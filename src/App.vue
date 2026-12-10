@@ -1,282 +1,91 @@
 <template>
-  <TopNav :cartItemCount="cartItemCount"/>
-  <router-view
-    :products="products"
-    :cartItems="cartItems"
-    @addToCart="addToCart"
-    @removeFromCart="removeFromCart"
-    @submitOrder="submitOrder"
-  ></router-view>
+  <main>
+    <header><h1>Best Buy Electronics — Student Prototype</h1>
+      <p>Browse electronics and place a guest order.</p></header>
+    <p v-if="error" role="alert">{{ error }}</p>
+    <p v-if="message" role="status">{{ message }}</p>
+    <label>Category
+      <select v-model.number="category"><option :value="0">All categories</option>
+        <option v-for="c in roots" :key="c.id" :value="c.id">{{ c.name }}</option>
+      </select>
+    </label>
+    <section class="catalogue">
+      <article v-for="p in visible" :key="p.id">
+        <img :src="imageFor(p)" alt="" @error="fallback">
+        <h2>{{ p.name }}</h2><p>{{ p.brand }} · {{ money(p.price_cents) }}</p>
+        <p>{{ p.description }}</p><p>Available: {{ p.stock_quantity }}</p>
+        <button :disabled="busy || retryId !== '' || p.stock_quantity <= (cart[p.id] || 0)" @click="add(p)">Add to cart</button>
+      </article>
+    </section>
+    <section>
+      <h2>Shopping cart</h2>
+      <p v-if="lines.length === 0">Your cart is empty.</p>
+      <div v-for="line in lines" :key="line.product.id" class="cart-line">
+        <span>{{ line.product.name }} × {{ line.quantity }} — {{ money(line.product.price_cents * line.quantity) }}</span>
+        <button :disabled="busy || retryId !== ''" @click="remove(line.product.id)">Remove one</button>
+      </div>
+      <p><strong>Subtotal: {{ money(total) }}</strong></p>
+      <button :disabled="busy || !lines.length" @click="checkout">{{ busy ? 'Submitting...' : retryId ? 'Retry checkout' : 'Place order' }}</button>
+      <p v-if="retryId">A submission is unresolved. Retry the same cart and reference; check staff orders before starting another checkout.</p>
+    </section>
+  </main>
 </template>
-
 <script>
-import TopNav from './components/TopNav.vue'
-
+const money = n => new Intl.NumberFormat('en-CA',{style:'currency',currency:'CAD'}).format(n/100);
 export default {
-  name: 'App',
-  components: {
-    TopNav
+  name:'App',
+  data(){ return { products:[],categories:[],category:0,cart:{},busy:false,error:'',message:'',
+    retryId:'',customerId:'' }; },
+  computed:{
+    roots() {return this.categories.filter(c => c.parent_category_id == null);},
+    visible() {return this.products.filter(p => !this.category || p.category_id === this.category);},
+    lines(){ return this.products.filter(p=>this.cart[p.id]>0).map(product=>({product,quantity:this.cart[product.id]})); },
+    total(){ return this.lines.reduce((sum,l)=>sum+l.product.price_cents*l.quantity,0); }
   },
-  data() {
-    return {
-      cartItems: [],
-      products: [],
-    }
+  async mounted(){
+    try {
+      this.customerId=sessionStorage.getItem('guest-id') || crypto.randomUUID();
+      sessionStorage.setItem('guest-id',this.customerId);
+      const saved=JSON.parse(sessionStorage.getItem('pending-checkout') || 'null');
+      if(saved){ this.cart=saved.cart; this.retryId=saved.requestId; }
+      const [p,c]=await Promise.all([fetch('/api/products'),fetch('/api/categories')]);
+      if(!p.ok || !c.ok) throw new Error('Catalogue unavailable');
+      this.products=await p.json(); this.categories=await c.json();
+    } catch(e){ this.error=e.message; }
   },
-  computed: {
-    cartItemCount() {
-      return this.cartItems.reduce((total, item) => {
-        return total + item.quantity
-      }, 0)
-    }
-  },
-  mounted() {
-    this.getProducts()
-  },
-  methods: {
-    getProducts() {
-      fetch('/products')
-        .then(response => response.json())
-        .then(products => {
-          console.log('success getting proxy products')
-          this.products = products
-        })
-        .catch(error => {
-          console.log(error)
-          alert('Error occurred while fetching products')
-        })
-    },
-    addToCart({ productId, quantity }) {
-      // check if the product is already in the cart
-      const existingCartItem = this.cartItems.find(
-        item => item.product.id == productId
-      )
-      if (existingCartItem) {
-        // if it is, increment the quantity
-        existingCartItem.quantity += quantity
-      } else {
-        // if not, find the product, and add it with quantity to the cart
-        const product = this.products.find(product => product.id == productId)
-        this.cartItems.push({ product, quantity })
-      }
-    },
-    removeFromCart(index) {
-      this.cartItems.splice(index, 1)
-    },
-    submitOrder() {
-      // get the order-service URL from an environment variable
-      // const orderServiceUrl = process.env.VUE_APP_ORDER_SERVICE_URL;
-
-      // create an order object
-      const order = {
-        customerId: Math.floor(Math.random() * 10000000000).toString(),
-        items: this.cartItems.map(item => {
-          return {
-            productId: item.product.id,
-            quantity: item.quantity,
-            price: item.product.price
+  methods:{
+    money,
+    imageFor(p){ return p.image && !p.image.startsWith("/products/") ? p.image : "/placeholder.png"; },
+    fallback(e){ if(!e.target.src.endsWith('/placeholder.png')) e.target.src='/placeholder.png'; },
+    add(p){ if(!this.retryId && (this.cart[p.id]||0)<Math.min(20,p.stock_quantity)) this.cart[p.id]=(this.cart[p.id]||0)+1; },
+    remove(id){ if(!this.retryId && this.cart[id]>0) this.cart[id]--; },
+    async checkout(){
+      this.busy=true; this.error=''; this.message='';
+      this.retryId=this.retryId || crypto.randomUUID();
+      sessionStorage.setItem('pending-checkout',JSON.stringify({cart:this.cart,requestId:this.retryId}));
+      try {
+        const response=await fetch('/api/checkout',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({customerId:this.customerId,requestId:this.retryId,
+            items:this.lines.map(l=>({productId:l.product.id,quantity:l.quantity}))})});
+        const result=await response.json();
+        if(response.status!==202) {
+          // A definitive validation rejection allows cart edits; an ambiguous 503 does not.
+          if(response.status===400 || response.status===422) {
+            this.retryId=''; sessionStorage.removeItem('pending-checkout');
           }
-        })
-      }
-
-      console.log(JSON.stringify(order));
-
-      // call the order-service using fetch
-      fetch(`/order`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify(order)
-      })
-        .then(response => {
-          console.log(response)
-          if (!response.ok) {
-            alert('Error occurred while submitting order')
-          } else {
-            this.cartItems = []
-            alert('Order submitted successfully')
-          }
-        })
-        .catch(error => {
-          console.log(error)
-          alert('Error occurred while submitting order')
-        })
+          throw new Error(result.error || 'Checkout failed');
+        }
+        this.message='Order submitted: '+result.orderId;
+        this.retryId=''; this.cart={}; sessionStorage.removeItem('pending-checkout');
+      } catch(e){ this.error=e.message; } finally { this.busy=false; }
     }
-  },
-}
+  }
+};
 </script>
-
 <style>
-body {
-  background-image: url('@/assets/algonquin.jpg');
-  background-size: cover;
-  background-position: center;
-  background-attachment: fixed; /* Keeps the background in place when scrolling */
-  margin: 0;
-  padding: 0;
-}
-
-#app {
-  font-family: Avenir, Helvetica, Arial, sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  text-align: center;
-  color: #2c3e50;
-  margin-top: 120px;
-}
-
-footer {
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  background-color: #0a5620;
-  color: #fff;
-  padding: 1rem;
-  margin: 0;
-}
-
-nav {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-ul {
-  display: flex;
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-li {
-  margin: 0 1rem;
-}
-
-a {
-  color: #fff;
-  text-decoration: none;
-}
-
-button {
-  padding: 10px;
-  background-color: #005f8b;
-  color: #fff;
-  border: none;
-  border-radius: 5px;
-  cursor: pointer;
-  height: 42px;
-}
-
-.product-list {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-}
-
-.product-card {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: space-between;
-  margin: 1rem;
-  padding: 1rem;
-  border: 1px solid #ccc;
-  border-radius: 0.5rem;
-  background-color: rgba(255, 255, 255, 0.9);
-}
-
-.product-card img {
-  max-width: 100%;
-  margin-bottom: 1rem;
-}
-
-.product-card a {
-  text-decoration: none;
-  color: #333;
-}
-
-.product-card h2 {
-  font-weight: bold;
-  margin-bottom: 0.5rem;
-}
-
-.product-card p {
-  margin-bottom: 1rem;
-}
-
-.product-controls {
-  display: flex;
-  align-items: center;
-  margin-top: 0.5rem;
-}
-
-.product-controls p {
-  margin-right: 20px;
-}
-
-.product-controls button:hover {
-  background-color: #005f8b;
-}
-
-.product-price {
-  font-weight: bold;
-  font-size: 1.2rem;
-}
-
-.quantity-input {
-  width: 50px;
-  height: 30px;
-  border: 1px solid #ccc;
-  border-radius: 5px;
-  padding: 5px;
-  margin-right: 10px;
-}
-
-.shopping-cart {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  background-color: rgba(255, 255, 255, 0.9);
-}
-
-.shopping-cart h2 {
-  font-size: 24px;
-  margin-bottom: 20px;
-}
-
-.shopping-cart-table {
-  width: 100%;
-  border-collapse: collapse;
-}
-
-.shopping-cart-table th,
-.shopping-cart-table td {
-  padding: 10px;
-  text-align: left;
-  border-bottom: 1px solid #ddd;
-}
-
-.shopping-cart-table th {
-  font-weight: bold;
-}
-
-.shopping-cart-table td img {
-  display: block;
-  margin: 0 auto;
-}
-
-.checkout-button {
-  margin-top: 20px;
-  padding: 10px 20px;
-  background-color: #007acc;
-  color: #fff;
-  border: none;
-  border-radius: 5px;
-  cursor: pointer;
-}
-
-.checkout-button:hover {
-  background-color: #005f8b;
-}
+body{font-family:system-ui,sans-serif;margin:0;background:#f5f6f8;color:#182338}main{max-width:1100px;margin:auto;padding:24px}
+header{border-bottom:2px solid #163c72;margin-bottom:18px}.catalogue{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;margin:16px 0}
+article,section:last-child{background:white;border:1px solid #ddd;padding:16px;border-radius:8px}article img{width:100%;height:125px;object-fit:contain}
+h2{font-size:1.1rem}button,select{font:inherit;padding:8px;margin:4px}button{cursor:pointer}button:disabled{cursor:default}
+.cart-line{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
 </style>
