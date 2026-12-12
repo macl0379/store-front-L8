@@ -105,3 +105,58 @@ test('template and script do not use obsolete product/category field names', () 
   const source = fs.readFileSync(path.join(__dirname, '../src/App.vue'), 'utf8');
   assert.doesNotMatch(source, /\.(stockQuantity|categoryId|subCategoryId|parentCategoryId|isActive)\b/);
 });
+
+test('parses category links, subcategory links and separate checkout route', () => {
+  const {vm} = component();
+  assert.deepEqual(vm.readRoute('#/'), {
+    page:'catalogue', category:0, subcategory:0, searchQuery:''
+  });
+  assert.equal(vm.categoryHref(1,2),'#/category/1?subcategory=2');
+  assert.deepEqual(vm.readRoute('#/category/1?subcategory=2'), {
+    page:'catalogue', category:1, subcategory:2, searchQuery:''
+  });
+  assert.equal(vm.readRoute('#/checkout').page,'checkout');
+  assert.equal(vm.readRoute('#/?q=USB%20charger').searchQuery,'USB charger');
+});
+
+test('subcategory, availability and search filters use current catalogue fields', () => {
+  const {vm} = component();
+  const desktop = {...laptop,id:3,name:'Desktop',sub_category_id:3,stock_quantity:0,price_cents:125000};
+  vm.products = [laptop,desktop,phone];
+  vm.category = 1; vm.subcategory = 2;
+  assert.deepEqual(vm.visible.map(p=>p.id),[1]);
+  vm.subcategory = 0; vm.inStockOnly = true;
+  assert.deepEqual(vm.visible.map(p=>p.id),[1]);
+  vm.inStockOnly = false; vm.searchQuery = 'desktop';
+  assert.deepEqual(vm.visible.map(p=>p.id),[3]);
+  vm.searchQuery = ''; vm.sort = 'price-desc';
+  assert.deepEqual(vm.visible.map(p=>p.id),[3,1]);
+});
+
+test('cart spans category changes and supports complete removal', () => {
+  const {vm,storage} = component();
+  vm.products = [laptop,phone];
+  vm.category = 1; vm.add(laptop);
+  vm.category = 5; vm.add(phone);
+  assert.equal(vm.cartCount,2);
+  assert.equal(vm.lines.length,2);
+  assert.deepEqual(JSON.parse(storage.get('bestbuy-cart')), {1:1,2:1});
+  vm.removeAll(1);
+  assert.equal(vm.cartCount,1);
+  assert.equal(vm.lines[0].product.id,2);
+});
+
+test('retry payload remains unchanged even if a product disappears', async () => {
+  const payloads = [];
+  const {vm} = component(async (_,options) => {
+    const payload = JSON.parse(options.body);
+    payloads.push(payload);
+    return {status:payloads.length===1 ? 503 : 202, json:async () => ({orderId:payload.requestId})};
+  });
+  vm.products=[laptop]; vm.add(laptop);
+  await vm.checkout();
+  vm.products=[];
+  await vm.checkout();
+  assert.deepEqual(payloads[0],payloads[1]);
+  assert.equal(vm.cartCount,0);
+});
